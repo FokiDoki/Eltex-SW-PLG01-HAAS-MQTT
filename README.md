@@ -94,27 +94,6 @@ The example configuration contains no active `[[plugs]]` entries. A commented
 manual example is included for reference, and the interactive configurator
 adds the real plug entry.
 
-For a secret supplied through systemd rather than stored in TOML:
-
-```toml
-[mqtt]
-username = "mqttdevice"
-password_env = "ELTEX_MQTT_PASSWORD"
-```
-
-Create `/etc/eltex-sw-plg01-manager/environment`:
-
-```text
-ELTEX_MQTT_PASSWORD=change-me
-```
-
-Protect it with:
-
-```bash
-sudo chown root:eltex-plug-manager \
-  /etc/eltex-sw-plg01-manager/environment
-sudo chmod 0640 /etc/eltex-sw-plg01-manager/environment
-```
 
 ### 3. Put the plug into setup mode
 
