@@ -1,0 +1,39 @@
+# HTTP endpoint read by Prometheus. Use 0.0.0.0 to listen on every IPv4
+# interface of the host; the default exposes metrics only locally.
+[http]
+host = "127.0.0.1"
+port = 3500
+metrics_path = "/metrics"
+
+# The plugs, Home Assistant, and this manager use the same MQTT broker.
+[mqtt]
+host = "127.0.0.1"
+port = 1883
+username = "mqttdevice"
+password = "CHANGE_ME"
+# Instead of password above, systemd can supply a secret from its environment:
+# password_env = "ELTEX_MQTT_PASSWORD"
+client_id = "eltex-sw-plg01-manager"
+keepalive = 30
+qos = 1
+base_topic = "eltex_sw_plg01"
+discovery_prefix = "homeassistant"
+
+[manager]
+reconnect_delay_seconds = 2.0
+command_timeout_seconds = 5.0
+log_level = "INFO"
+
+# node_id is the physical identifier used by the vendor firmware. id is a
+# stable ASCII MQTT slug. Home Assistant owns the user-facing device name.
+# default_name is only the initial name suggested by MQTT Discovery. If it is
+# omitted, the manager suggests "ELTEX SW-PLG01 <id>".
+# The interactive configurator adds real [[plugs]] entries. For manual setup,
+# uncomment and edit the example below.
+#[[plugs]]
+#node_id = "00000000-0000-0000-0000-000000000002"
+#id = "kitchen"
+#default_name = "Kitchen plug"
+#report_interval_ms = 1000
+#relay_poll_interval_ms = 1000
+#availability_timeout_ms = 5000

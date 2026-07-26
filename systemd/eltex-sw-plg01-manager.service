@@ -1,0 +1,34 @@
+[Unit]
+Description=ELTEX SW-PLG01 MQTT and Prometheus manager
+Documentation=file:/opt/eltex-sw-plg01-manager/eltex_sw_plg01_manager/README.md
+Wants=network-online.target
+After=network-online.target mosquitto.service
+
+[Service]
+Type=simple
+User=eltex-plug-manager
+Group=eltex-plug-manager
+WorkingDirectory=/opt/eltex-sw-plg01-manager
+Environment=PYTHONDONTWRITEBYTECODE=1
+EnvironmentFile=-/etc/eltex-sw-plg01-manager/environment
+ExecStart=/opt/eltex-sw-plg01-manager/.venv/bin/python3 -m eltex_sw_plg01_manager --config /etc/eltex-sw-plg01-manager/config.toml
+Restart=on-failure
+RestartSec=2s
+TimeoutStopSec=10s
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+CapabilityBoundingSet=
+AmbientCapabilities=
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target
