@@ -87,24 +87,6 @@ SW-RLY01 availability follows the device's retained
 not change its availability. Native reports and command timeouts are used as
 additional online/offline evidence.
 
-To keep the password out of TOML, configure `password_env` and put the value in
-`/etc/eltex-device-manager/environment`:
-
-```toml
-[mqtt]
-username = "mqttdevice"
-password_env = "ELTEX_MQTT_PASSWORD"
-```
-
-```text
-ELTEX_MQTT_PASSWORD=change-me
-```
-
-```bash
-sudo chown root:eltex-device-manager /etc/eltex-device-manager/environment
-sudo chmod 0640 /etc/eltex-device-manager/environment
-```
-
 Validate changes before restarting:
 
 ```bash
