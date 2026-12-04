@@ -60,6 +60,64 @@ class ConfigTests(unittest.TestCase):
         config = self.load(VALID_CONFIG.split("[[plugs]]", 1)[0])
         self.assertEqual(config.plugs, ())
 
+    def test_devices_accept_a_mixed_plug_and_two_channel_relay(self) -> None:
+        config = self.load(
+            VALID_CONFIG.split("[[plugs]]", 1)[0]
+            + """
+[[devices]]
+type = "sw-plg01"
+node_id = "plug-node"
+id = "plug"
+
+[[devices]]
+type = "sw-rly01"
+node_id = "relay-node"
+id = "relay"
+"""
+        )
+        self.assertEqual([device.type for device in config.devices], ["sw-plg01", "sw-rly01"])
+        self.assertEqual(config.devices[1].discovery_name, "ELTEX SW-RLY01 relay")
+        self.assertEqual(config.devices[1].report_interval_ms, 0)
+        self.assertEqual(config.devices[1].relay_poll_interval_ms, 1000)
+        self.assertEqual(config.devices[1].availability_timeout_ms, 5000)
+
+    def test_relay_accepts_poll_interval_but_rejects_report_interval(self) -> None:
+        config = self.load(
+            VALID_CONFIG.split("[[plugs]]", 1)[0]
+            + """
+[[devices]]
+type = "sw-rly01"
+node_id = "relay-node"
+id = "relay"
+relay_poll_interval_ms = 2500
+"""
+        )
+        self.assertEqual(config.devices[0].relay_poll_interval_ms, 2500)
+
+        with self.assertRaisesRegex(ConfigError, "not supported by sw-rly01"):
+            self.load(
+                VALID_CONFIG.split("[[plugs]]", 1)[0]
+                + """
+[[devices]]
+type = "sw-rly01"
+node_id = "relay-node"
+id = "relay"
+report_interval_ms = 1000
+"""
+            )
+
+    def test_devices_and_legacy_plugs_cannot_be_mixed(self) -> None:
+        with self.assertRaisesRegex(ConfigError, "cannot be configured together"):
+            self.load(
+                VALID_CONFIG
+                + """
+[[devices]]
+type = "sw-rly01"
+node_id = "relay-node"
+id = "relay"
+"""
+            )
+
     def test_duplicate_id_is_rejected(self) -> None:
         with self.assertRaisesRegex(ConfigError, "duplicate plugs.id"):
             self.load(

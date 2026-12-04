@@ -10,21 +10,22 @@ from unittest.mock import patch
 
 from eltex_sw_plg01_manager.config import load_config
 from eltex_sw_plg01_manager.eltex_sw_plg01_configurator import (
-    PlugEntry,
+    DeviceEntry,
     RegistrarSettings,
     WorkflowError,
-    add_plug,
-    append_plug,
+    add_device,
+    append_device,
     atomic_replace,
+    collect_device_entry,
     collect_registrar_settings,
-    default_plug_id,
+    default_device_id,
     parse_config,
     parse_ip_route_output,
     parse_proc_net_route,
-    plug_entries,
-    print_add_summary,
+    device_entries,
+    print_device_summary,
     registrar_command,
-    remove_plug,
+    remove_device,
     restore_config,
     run_registrar,
     validate_manager_config,
@@ -96,26 +97,68 @@ class ConfigEditingTests(unittest.TestCase):
                 Path(directory, "config.toml"),
             )
 
-    def test_default_plug_id_uses_the_first_four_node_id_characters(self) -> None:
+    def test_default_device_id_uses_the_first_four_node_id_characters(self) -> None:
         self.assertEqual(
-            default_plug_id("1d9a0442-eda4-4078-89df-7ffa1064296a"),
-            "eltex_sw_1d9a",
+            default_device_id("1d9a0442-eda4-4078-89df-7ffa1064296a"),
+            "eltex_1d9a",
         )
 
-    def test_append_and_remove_preserve_other_plugs(self) -> None:
-        appended = append_plug(
+    def test_append_and_remove_preserve_other_devices(self) -> None:
+        appended = append_device(
             BASE_CONFIG,
-            PlugEntry("node-3", "third", "Кухня"),
+            DeviceEntry("node-3", "third", "Кухня"),
         )
-        entries = plug_entries(parse_config(appended))
+        entries = device_entries(parse_config(appended))
         self.assertEqual([entry.id for entry in entries], ["first", "second", "third"])
         self.assertIn('default_name = "Кухня"', appended)
 
-        updated = remove_plug(appended, 1)
-        entries = plug_entries(parse_config(updated))
+        updated = remove_device(appended, 1)
+        entries = device_entries(parse_config(updated))
         self.assertEqual([entry.id for entry in entries], ["first", "third"])
         self.assertIn('id = "first"', updated)
         self.assertIn('id = "third"', updated)
+
+    def test_append_relay_to_new_devices_table_writes_its_type(self) -> None:
+        source = """\
+[mqtt]
+host = "broker.lan"
+"""
+        updated = append_device(
+            source,
+            DeviceEntry("relay-node", "hall", "Hall relay", "sw-rly01"),
+        )
+        self.assertIn("[[devices]]", updated)
+        self.assertIn('type = "sw-rly01"', updated)
+        self.assertEqual(device_entries(parse_config(updated))[0].type, "sw-rly01")
+
+    def test_adding_relay_migrates_legacy_plugs_to_typed_devices(self) -> None:
+        updated = append_device(
+            BASE_CONFIG,
+            DeviceEntry("relay-node", "hall", "Hall relay", "sw-rly01"),
+        )
+        self.assertNotIn("[[plugs]]", updated)
+        self.assertEqual(
+            [entry.type for entry in device_entries(parse_config(updated))],
+            ["sw-plg01", "sw-plg01", "sw-rly01"],
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory, "config.toml")
+            path.write_text(updated, encoding="utf-8")
+            self.assertEqual(len(load_config(path).devices), 3)
+
+    def test_single_device_collection_flow_accepts_sw_rly01(self) -> None:
+        with (
+            patch(
+                "eltex_sw_plg01_manager.eltex_sw_plg01_configurator.UI.choose",
+                return_value=1,
+            ),
+            patch(
+                "eltex_sw_plg01_manager.eltex_sw_plg01_configurator.UI.prompt",
+                side_effect=["relay-node", "hall", "Hall relay"],
+            ),
+        ):
+            entry = collect_device_entry([])
+        self.assertEqual(entry, DeviceEntry("relay-node", "hall", "Hall relay", "sw-rly01"))
 
     def test_toml_comments_and_unrelated_formatting_are_preserved(self) -> None:
         source = """\
@@ -127,16 +170,16 @@ host = "broker.lan"  # keep this comment
 node_id = "node-1"
 id = "first"
 """
-        appended = append_plug(source, PlugEntry("node-2", "second"))
-        updated = remove_plug(appended, 1)
+        appended = append_device(source, DeviceEntry("node-2", "second"))
+        updated = remove_device(appended, 1)
         self.assertIn("# Manager comment", updated)
         self.assertIn("[mqtt] # broker settings", updated)
         self.assertIn('host = "broker.lan"  # keep this comment', updated)
         self.assertEqual(updated, source)
 
-    def test_removing_the_last_plug_produces_a_valid_empty_manager(self) -> None:
-        one_plug = remove_plug(BASE_CONFIG, 1)
-        empty = remove_plug(one_plug, 0)
+    def test_removing_the_last_device_produces_a_valid_empty_manager(self) -> None:
+        one_device = remove_device(BASE_CONFIG, 1)
+        empty = remove_device(one_device, 0)
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory, "config.toml")
             path.write_text(empty, encoding="utf-8")
@@ -169,13 +212,13 @@ id = "first"
             with (
                 patch(
                     "eltex_sw_plg01_manager.eltex_sw_plg01_configurator."
-                    "show_plug_access_point_instructions",
+                    "show_device_access_point_instructions",
                     return_value="192.168.4.1",
                 ),
                 patch(
                     "eltex_sw_plg01_manager.eltex_sw_plg01_configurator."
-                    "collect_plug_entry",
-                    return_value=PlugEntry("node-3", "third"),
+                    "collect_device_entry",
+                    return_value=DeviceEntry("node-3", "third"),
                 ),
                 patch(
                     "eltex_sw_plg01_manager.eltex_sw_plg01_configurator."
@@ -193,7 +236,7 @@ id = "first"
                 redirect_stdout(io.StringIO()),
                 self.assertRaisesRegex(WorkflowError, "did not confirm"),
             ):
-                add_plug(path, Path("/tmp/plgreg.py"), BASE_CONFIG)
+                add_device(path, Path("/tmp/plgreg.py"), BASE_CONFIG)
             self.assertEqual(path.read_text(encoding="utf-8"), BASE_CONFIG)
 
 
@@ -211,7 +254,7 @@ class RegistrarCommandTests(unittest.TestCase):
     def test_required_plgreg_parameters_are_forwarded(self) -> None:
         command = registrar_command(
             Path("/tmp/plgreg.py"),
-            PlugEntry("node", "plug"),
+            DeviceEntry("node", "relay", type="sw-rly01"),
             self.settings(),
         )
         self.assertIn("--ssid", command)
@@ -244,20 +287,20 @@ class RegistrarCommandTests(unittest.TestCase):
         broker_prompt = next(
             call
             for call in prompt.call_args_list
-            if call.args[0] == "MQTT broker reachable by the plug"
+            if call.args[0] == "MQTT broker reachable by the device"
         )
         self.assertNotIn("default", broker_prompt.kwargs)
         labels = [call.args[0] for call in prompt.call_args_list]
-        self.assertNotIn("Plug setup TCP port", labels)
+        self.assertNotIn("Device setup TCP port", labels)
         self.assertNotIn("Registration timeout in seconds", labels)
         self.assertEqual(settings.mqtt_broker, "broker.lan:1883")
 
     def test_review_omits_passwords_and_registration_transport_defaults(self) -> None:
         output = io.StringIO()
         with redirect_stdout(output):
-            print_add_summary(
+            print_device_summary(
                 Path("/tmp/config.toml"),
-                PlugEntry("node", "plug"),
+                DeviceEntry("node", "device"),
                 self.settings(),
             )
         review = output.getvalue()
@@ -286,7 +329,7 @@ class RegistrarCommandTests(unittest.TestCase):
             self.assertEqual(
                 run_registrar(
                     Path("/tmp/plgreg.py"),
-                    PlugEntry("node", "plug"),
+                    DeviceEntry("node", "device"),
                     self.settings(),
                 ),
                 1,

@@ -2,13 +2,17 @@ from __future__ import annotations
 
 import unittest
 
-from eltex_sw_plg01_manager.config import PlugConfig
+from eltex_sw_plg01_manager.config import DeviceConfig, PlugConfig
 from eltex_sw_plg01_manager.model import (
     CURRENT_CODE,
     POWER_CODE,
     RELAY_STATE_CODE,
+    RSSI_CODE,
+    SNR_CODE,
     VOLTAGE_CODE,
     PlugState,
+    RuntimeState,
+    SwRly01State,
 )
 
 
@@ -53,6 +57,61 @@ class ModelTests(unittest.TestCase):
 
     def test_telemetry_does_not_claim_a_user_facing_name(self) -> None:
         self.assertNotIn("name", self.plug.telemetry())
+
+    def test_two_channel_relay_keeps_states_separate(self) -> None:
+        relay = SwRly01State(DeviceConfig("node", "relay", type="sw-rly01"))
+        self.assertIsNone(relay.channel_1.actual_state)
+        self.assertIsNone(relay.channel_2.actual_state)
+        self.assertEqual(
+            relay.update_report(
+                0, RELAY_STATE_CODE, b"1", now_monotonic=1.0, now=10.0
+            ),
+            ("relay_1",),
+        )
+        self.assertEqual(
+            relay.update_report(
+                1, RELAY_STATE_CODE, b"0", now_monotonic=2.0, now=20.0
+            ),
+            ("relay_2",),
+        )
+        self.assertTrue(relay.channel_1.actual_state)
+        self.assertFalse(relay.channel_2.actual_state)
+        self.assertEqual(relay.channel_1.last_report_timestamp, 10.0)
+        self.assertEqual(relay.channel_2.last_report_timestamp, 20.0)
+        telemetry = relay.telemetry()
+        self.assertEqual(
+            telemetry["channels"],
+            [
+                {"channel": 1, "actual_state": True, "last_report_timestamp": 10.0},
+                {"channel": 2, "actual_state": False, "last_report_timestamp": 20.0},
+            ],
+        )
+        self.assertNotIn("energy_wh", telemetry)
+        self.assertNotIn("relay_closed", telemetry)
+
+    def test_runtime_state_creates_the_relay_model(self) -> None:
+        state = RuntimeState.from_configs(
+            (DeviceConfig("node", "relay", type="sw-rly01"),)
+        )
+        self.assertIsInstance(state.devices["node"], SwRly01State)
+
+    def test_two_channel_relay_accepts_diagnostics_only_on_channel_one(self) -> None:
+        relay = SwRly01State(DeviceConfig("node", "relay", type="sw-rly01"))
+        self.assertEqual(
+            relay.update_report(1, RSSI_CODE, b"-10", now_monotonic=1.0),
+            (),
+        )
+        self.assertIsNone(relay.rssi_dbm)
+        self.assertEqual(
+            relay.update_report(0, RSSI_CODE, b"-36", now_monotonic=2.0),
+            ("rssi",),
+        )
+        self.assertEqual(
+            relay.update_report(0, SNR_CODE, b"37", now_monotonic=3.0),
+            ("snr",),
+        )
+        self.assertEqual(relay.rssi_dbm, -36.0)
+        self.assertEqual(relay.snr_db, 37.0)
 
 
 if __name__ == "__main__":

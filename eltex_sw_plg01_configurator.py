@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Interactive ELTEX SW-PLG01 registration and manager configuration."""
+"""Interactive registration and configuration for supported ELTEX devices."""
 
 from __future__ import annotations
 
@@ -51,10 +51,11 @@ from tomlkit.items import AoT  # noqa: E402
 from tomlkit.toml_document import TOMLDocument  # noqa: E402
 
 SCRIPT_DIR = Path(__file__).resolve().parent
-DEFAULT_CONFIG = Path("/etc/eltex-sw-plg01-manager/config.toml")
+DEFAULT_CONFIG = Path("/etc/eltex-device-manager/config.toml")
 DEFAULT_REGISTRAR = SCRIPT_DIR / "tools" / "plgreg.py"
-SERVICE_NAME = "eltex-sw-plg01-manager.service"
-PLUG_ID_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+SERVICE_NAME = "eltex-device-manager.service"
+DEVICE_ID_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+DEVICE_TYPES = ("sw-plg01", "sw-rly01")
 
 
 class WorkflowError(RuntimeError):
@@ -222,10 +223,11 @@ class Gateway:
 
 
 @dataclass(frozen=True)
-class PlugEntry:
+class DeviceEntry:
     node_id: str
     id: str
     default_name: str | None = None
+    type: str = "sw-plg01"
 
 
 @dataclass(frozen=True)
@@ -240,7 +242,7 @@ class RegistrarSettings:
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description=("Interactively register an ELTEX SW-PLG01 and update the manager")
+        description="Interactively register an ELTEX device and update the manager"
     )
     parser.add_argument(
         "--config",
@@ -268,14 +270,14 @@ def validate_node_id(value: str) -> str:
     return value
 
 
-def validate_plug_id(value: str) -> str:
-    if not PLUG_ID_RE.fullmatch(value):
+def validate_device_id(value: str) -> str:
+    if not DEVICE_ID_RE.fullmatch(value):
         raise ValueError("ID may contain only ASCII letters, digits, '_' and '-'.")
     return value
 
 
-def default_plug_id(node_id: str) -> str:
-    return f"eltex_sw_{node_id[:4]}"
+def default_device_id(node_id: str) -> str:
+    return f"eltex_{node_id[:4]}"
 
 
 def validate_ipv4(value: str) -> str:
@@ -284,7 +286,7 @@ def validate_ipv4(value: str) -> str:
     except ValueError as error:
         raise ValueError("Enter a valid IPv4 address.") from error
     if address.version != 4:
-        raise ValueError("The plug setup endpoint requires an IPv4 address.")
+        raise ValueError("The device setup endpoint requires an IPv4 address.")
     return str(address)
 
 
@@ -423,7 +425,7 @@ def choose_device_gateway() -> str:
     else:
         UI.warning("The default gateway could not be detected automatically.")
     return UI.prompt(
-        "Plug IP address (current default gateway)",
+        "Device IP address (current default gateway)",
         default=default,
         validator=validate_ipv4,
     )
@@ -434,58 +436,98 @@ def parse_config(text: str) -> TOMLDocument:
         raw = tomlkit.parse(text)
     except (tomlkit.exceptions.ParseError, tomlkit.exceptions.TOMLKitError) as error:
         raise WorkflowError(f"Invalid manager TOML: {error}") from error
-    plugs = raw.get("plugs", [])
-    if not isinstance(plugs, (list, AoT)):
-        raise WorkflowError("The manager 'plugs' value must be an array of tables.")
+    if "devices" in raw and "plugs" in raw:
+        raise WorkflowError("The manager cannot contain both 'devices' and legacy 'plugs'.")
+    table_name = "plugs" if "plugs" in raw else "devices"
+    devices = raw.get(table_name, [])
+    if not isinstance(devices, (list, AoT)):
+        raise WorkflowError(f"The manager '{table_name}' value must be an array of tables.")
     return raw
 
 
-def plug_entries(raw: Mapping[str, object]) -> list[PlugEntry]:
-    entries: list[PlugEntry] = []
-    plugs = raw.get("plugs", [])
-    if not isinstance(plugs, (list, AoT)):
-        raise WorkflowError("The manager 'plugs' value must be an array of tables.")
-    for index, plug in enumerate(plugs, 1):
-        if not isinstance(plug, Mapping):
-            raise WorkflowError(f"Plug entry #{index} is not a TOML table.")
-        node_id = plug.get("node_id")
-        plug_id = plug.get("id")
-        default_name = plug.get("default_name", plug.get("name"))
-        if not isinstance(node_id, str) or not isinstance(plug_id, str):
+def device_entries(raw: Mapping[str, object]) -> list[DeviceEntry]:
+    entries: list[DeviceEntry] = []
+    if "devices" in raw and "plugs" in raw:
+        raise WorkflowError("The manager cannot contain both 'devices' and legacy 'plugs'.")
+    table_name = "plugs" if "plugs" in raw else "devices"
+    devices = raw.get(table_name, [])
+    if not isinstance(devices, (list, AoT)):
+        raise WorkflowError(f"The manager '{table_name}' value must be an array of tables.")
+    for index, device in enumerate(devices, 1):
+        if not isinstance(device, Mapping):
+            raise WorkflowError(f"Device entry #{index} is not a TOML table.")
+        node_id = device.get("node_id")
+        device_id = device.get("id")
+        default_name = device.get("default_name", device.get("name"))
+        device_type = "sw-plg01" if table_name == "plugs" else device.get("type")
+        if not isinstance(node_id, str) or not isinstance(device_id, str):
             raise WorkflowError(
-                f"Plug entry #{index} does not contain string node_id and id."
+                f"Device entry #{index} does not contain string node_id and id."
             )
         if default_name is not None and not isinstance(default_name, str):
-            raise WorkflowError(f"Plug entry #{index} has an invalid name.")
-        entries.append(PlugEntry(node_id, plug_id, default_name))
+            raise WorkflowError(f"Device entry #{index} has an invalid name.")
+        if device_type not in {"sw-plg01", "sw-rly01"}:
+            raise WorkflowError(f"Device entry #{index} has an invalid type.")
+        entries.append(DeviceEntry(node_id, device_id, default_name, device_type))
     return entries
 
 
-def append_plug(text: str, plug: PlugEntry) -> str:
-    document = parse_config(text)
+def migrate_legacy_plugs(document: TOMLDocument) -> AoT:
+    """Convert legacy ``[[plugs]]`` entries to typed ``[[devices]]`` entries."""
     plugs = document.get("plugs")
-    if plugs is None:
-        plugs = tomlkit.aot()
-        document.add("plugs", plugs)
     if not isinstance(plugs, AoT):
         raise WorkflowError("The manager 'plugs' value is not an array of tables.")
+    devices = tomlkit.aot()
+    for plug in plugs:
+        if not isinstance(plug, Mapping):
+            raise WorkflowError("A legacy plug entry is not a TOML table.")
+        entry = tomlkit.table()
+        entry.add("type", "sw-plg01")
+        for key, value in plug.items():
+            entry.add(key, value)
+        devices.append(entry)
+    del document["plugs"]
+    document.add("devices", devices)
+    return devices
+
+
+def append_device(text: str, device: DeviceEntry) -> str:
+    document = parse_config(text)
+    if "devices" in document and "plugs" in document:
+        raise WorkflowError("The manager cannot contain both 'devices' and legacy 'plugs'.")
+    if "plugs" in document and device.type != "sw-plg01":
+        devices = migrate_legacy_plugs(document)
+        table_name = "devices"
+    else:
+        table_name = "plugs" if "plugs" in document else "devices"
+        devices = document.get(table_name)
+    if devices is None:
+        devices = tomlkit.aot()
+        document.add(table_name, devices)
+    if not isinstance(devices, AoT):
+        raise WorkflowError(f"The manager '{table_name}' value is not an array of tables.")
     entry = tomlkit.table()
-    entry.add("node_id", plug.node_id)
-    entry.add("id", plug.id)
-    if plug.default_name:
-        entry.add("default_name", plug.default_name)
-    plugs.append(entry)
+    if table_name == "devices":
+        entry.add("type", device.type)
+    entry.add("node_id", device.node_id)
+    entry.add("id", device.id)
+    if device.default_name:
+        entry.add("default_name", device.default_name)
+    devices.append(entry)
     return tomlkit.dumps(document)
 
 
-def remove_plug(text: str, index: int) -> str:
+def remove_device(text: str, index: int) -> str:
     document = parse_config(text)
-    plugs = document.get("plugs")
-    if not isinstance(plugs, AoT) or not 0 <= index < len(plugs):
-        raise WorkflowError("Selected plug no longer exists.")
-    del plugs[index]
-    if not plugs:
-        del document["plugs"]
+    if "devices" in document and "plugs" in document:
+        raise WorkflowError("The manager cannot contain both 'devices' and legacy 'plugs'.")
+    table_name = "plugs" if "plugs" in document else "devices"
+    devices = document.get(table_name)
+    if not isinstance(devices, AoT) or not 0 <= index < len(devices):
+        raise WorkflowError("Selected device no longer exists.")
+    del devices[index]
+    if not devices:
+        del document[table_name]
     return tomlkit.dumps(document)
 
 
@@ -655,20 +697,12 @@ def configured_mqtt_credentials(
     return login, password
 
 
-def show_plug_access_point_instructions() -> str:
-    UI.section("Connect to the plug setup Wi-Fi")
+def show_device_access_point_instructions() -> str:
+    UI.section("Connect to the device setup Wi-Fi")
     print(
-        "Find the QR code on the side of the plug and scan it with a QR scanner.\n"
-        "It contains Wi-Fi credentials in this form:"
-    )
-    print(UI.style("┌──────────────────────────────────────┐", UI.CYAN))
-    print(UI.style("│ Network Name:                       │", UI.CYAN))
-    print(UI.style("│ ELTEX_SW_PLG01_XXXXXX               │", UI.BOLD, UI.CYAN))
-    print(UI.style("│ Type: WPA                            │", UI.CYAN))
-    print(UI.style("│ Password: AA12345678                 │", UI.BOLD, UI.CYAN))
-    print(UI.style("└──────────────────────────────────────┘", UI.CYAN))
-    print(
-        "Connect this computer to that access point. Internet access is not required."
+        "Use the QR code or device label to find the ELTEX setup Wi-Fi and its "
+        "credentials. Connect this computer to that network; Internet access is "
+        "not required."
     )
     try:
         answer = (
@@ -689,7 +723,10 @@ def show_plug_access_point_instructions() -> str:
     return choose_device_gateway()
 
 
-def collect_plug_entry(existing: list[PlugEntry]) -> PlugEntry:
+def collect_device_entry(existing: list[DeviceEntry]) -> DeviceEntry:
+    device_type = DEVICE_TYPES[
+        UI.choose("Device type:", ["SW-PLG01 (sw-plg01)", "SW-RLY01 (sw-rly01)"])
+    ]
     generated_node_id = str(uuid.uuid4())
     while True:
         node_id = UI.prompt(
@@ -703,15 +740,15 @@ def collect_plug_entry(existing: list[PlugEntry]) -> PlugEntry:
             continue
         break
 
-    default_id = default_plug_id(node_id)
+    default_id = default_device_id(node_id)
     while True:
-        plug_id = UI.prompt(
-            "Stable plug ID",
+        device_id = UI.prompt(
+            "Stable device ID",
             default=default_id or None,
-            validator=validate_plug_id,
+            validator=validate_device_id,
         )
-        if any(item.id == plug_id for item in existing):
-            UI.error("That plug ID already exists in the manager configuration.")
+        if any(item.id == device_id for item in existing):
+            UI.error("That device ID already exists in the manager configuration.")
             default_id = ""
             continue
         break
@@ -719,7 +756,7 @@ def collect_plug_entry(existing: list[PlugEntry]) -> PlugEntry:
         "Initial Home Assistant device name",
         optional=True,
     )
-    return PlugEntry(node_id, plug_id, default_name or None)
+    return DeviceEntry(node_id, device_id, default_name or None, device_type)
 
 
 def collect_registrar_settings(
@@ -734,20 +771,20 @@ def collect_registrar_settings(
 
     UI.section("Home Wi-Fi and MQTT settings")
     UI.info(
-        "These values are written to the plug by plgreg.py. "
+        "These values are written to the device by plgreg.py. "
         "The home Wi-Fi is not the temporary ELTEX setup access point."
     )
     home_ssid = UI.prompt("Home Wi-Fi SSID")
     home_password = UI.secret("Home Wi-Fi password")
     broker = UI.prompt(
-        "MQTT broker reachable by the plug",
+        "MQTT broker reachable by the device",
         validator=validate_mqtt_broker,
     )
     if broker.startswith(("127.", "localhost:")):
-        UI.warning("A loopback MQTT address normally cannot be reached by the plug.")
+        UI.warning("A loopback MQTT address normally cannot be reached by the device.")
         if not UI.confirm("Keep this MQTT broker address?", default=False):
             broker = UI.prompt(
-                "MQTT broker reachable by the plug",
+                "MQTT broker reachable by the device",
                 validator=validate_mqtt_broker,
             )
     login = UI.prompt(
@@ -771,7 +808,7 @@ def collect_registrar_settings(
 
 def registrar_command(
     registrar: Path,
-    plug: PlugEntry,
+    device: DeviceEntry,
     settings: RegistrarSettings,
 ) -> list[str]:
     command = [
@@ -786,7 +823,7 @@ def registrar_command(
         "--mqtt-password",
         settings.mqtt_password,
         "--node-id",
-        plug.node_id,
+        device.node_id,
         "--host",
         settings.device_host,
     ]
@@ -797,16 +834,16 @@ def registrar_command(
 
 def run_registrar(
     registrar: Path,
-    plug: PlugEntry,
+    device: DeviceEntry,
     settings: RegistrarSettings,
 ) -> int:
     if not registrar.is_file():
         raise WorkflowError(f"plgreg.py was not found at {registrar}.")
-    UI.section("Register the plug")
+    UI.section("Register the device")
     UI.rule("BEGIN plgreg.py OUTPUT")
     try:
         result = subprocess.run(
-            registrar_command(registrar, plug, settings),
+            registrar_command(registrar, device, settings),
             check=False,
         )
         return_code = result.returncode
@@ -905,7 +942,7 @@ def offer_manager_restart(
     if rollback_on_failure is None:
         UI.error(
             "The manager could not be restarted. The new configuration was "
-            "kept because the physical plug has already been registered."
+            "kept because the physical device has already been registered."
         )
         if detail:
             UI.muted(detail)
@@ -935,34 +972,35 @@ def offer_manager_restart(
         raise WorkflowError(message)
 
 
-def print_add_summary(
+def print_device_summary(
     config_path: Path,
-    plug: PlugEntry,
+    device: DeviceEntry,
     settings: RegistrarSettings,
 ) -> None:
     UI.section("Review")
     print(f"  Manager config:  {config_path}")
-    print(f"  Node ID:         {plug.node_id}")
-    print(f"  Plug ID:         {plug.id}")
-    print(f"  Initial HA name: {plug.default_name or '(generated by manager)'}")
-    print(f"  Plug address:    {settings.device_host}")
+    print(f"  Device type:     {device.type}")
+    print(f"  Node ID:         {device.node_id}")
+    print(f"  Device ID:       {device.id}")
+    print(f"  Initial HA name: {device.default_name or '(generated by manager)'}")
+    print(f"  Device address:  {settings.device_host}")
     print(f"  Home Wi-Fi:      {settings.home_ssid}")
     print(f"  MQTT broker:     {settings.mqtt_broker}")
     print(f"  MQTT login:      {settings.mqtt_login or '(empty)'}")
 
 
-def add_plug(config_path: Path, registrar: Path, text: str) -> None:
+def add_device(config_path: Path, registrar: Path, text: str) -> None:
     raw = parse_config(text)
-    existing = plug_entries(raw)
-    device_host = show_plug_access_point_instructions()
+    existing = device_entries(raw)
+    device_host = show_device_access_point_instructions()
 
-    UI.section("Plug identity")
-    plug = collect_plug_entry(existing)
+    UI.section("Device identity")
+    device = collect_device_entry(existing)
     settings = collect_registrar_settings(raw, config_path, device_host)
-    updated = append_plug(text, plug)
+    updated = append_device(text, device)
     validate_manager_config(updated, config_path)
-    print_add_summary(config_path, plug, settings)
-    if not UI.confirm("Register this plug and update the manager?", default=True):
+    print_device_summary(config_path, device, settings)
+    if not UI.confirm("Register this device and update the manager?", default=True):
         raise UserCancelled
 
     original = text.encode("utf-8")
@@ -970,7 +1008,7 @@ def add_plug(config_path: Path, registrar: Path, text: str) -> None:
     try:
         atomic_replace(config_path, updated.encode("utf-8"))
         config_committed = True
-        return_code = run_registrar(registrar, plug, settings)
+        return_code = run_registrar(registrar, device, settings)
     except (KeyboardInterrupt, WorkflowError):
         if config_committed:
             restore_config(config_path, original)
@@ -981,39 +1019,39 @@ def add_plug(config_path: Path, registrar: Path, text: str) -> None:
         raise WorkflowError(
             "plgreg.py did not confirm registration. "
             "The original manager configuration was restored. If the setup "
-            "Wi-Fi disappeared, the plug may still have accepted the network "
+            "Wi-Fi disappeared, the device may still have accepted the network "
             "settings; check the MQTT broker before retrying."
         )
 
-    UI.success("The plug accepted its network and MQTT configuration.")
-    UI.success(f"Plug '{plug.id}' was added to {config_path}.")
+    UI.success("The device accepted its network and MQTT configuration.")
+    UI.success(f"Device '{device.id}' was added to {config_path}.")
     offer_manager_restart(config_path)
 
 
-def remove_plug_interactively(config_path: Path, text: str) -> None:
+def remove_device_interactively(config_path: Path, text: str) -> None:
     raw = parse_config(text)
-    entries = plug_entries(raw)
+    entries = device_entries(raw)
     if not entries:
-        UI.info("There are no plugs in the manager configuration.")
+        UI.info("There are no devices in the manager configuration.")
         return
     choices = [
         f"{entry.id} — {entry.default_name or 'no initial name'} "
-        f"(node_id: {entry.node_id})"
+        f"({entry.type}; node_id: {entry.node_id})"
         for entry in entries
     ]
-    index = UI.choose("Select a plug to remove:", choices)
-    plug = entries[index]
+    index = UI.choose("Select a device to remove:", choices)
+    device = entries[index]
     UI.warning(
-        "This removes the plug from the manager configuration. "
-        "It does not factory-reset the physical plug."
+        "This removes the device from the manager configuration. "
+        "It does not factory-reset the physical device."
     )
-    if not UI.confirm(f"Remove '{plug.id}'?", default=False):
+    if not UI.confirm(f"Remove '{device.id}'?", default=False):
         raise UserCancelled
-    updated = remove_plug(text, index)
+    updated = remove_device(text, index)
     validate_manager_config(updated, config_path)
     original = text.encode("utf-8")
     atomic_replace(config_path, updated.encode("utf-8"))
-    UI.success(f"Plug '{plug.id}' was removed from {config_path}.")
+    UI.success(f"Device '{device.id}' was removed from {config_path}.")
     offer_manager_restart(
         config_path,
         rollback_on_failure=original,
@@ -1046,14 +1084,14 @@ def main() -> int:
     )
     UI = Console(color_enabled)
 
-    UI.title("ELTEX SW-PLG01 Interactive Configurator")
+    UI.title("ELTEX Device Manager Configurator")
 
     try:
         action = UI.choose(
             "What would you like to do?",
             [
-                "Add and register a plug",
-                "Remove a plug from the manager",
+                "Add and register a device",
+                "Remove a device from the manager",
                 "Exit",
             ],
         )
@@ -1063,9 +1101,9 @@ def main() -> int:
         text = read_config(config_path)
         validate_manager_config(text, config_path)
         if action == 0:
-            add_plug(config_path, args.registrar.expanduser().resolve(), text)
+            add_device(config_path, args.registrar.expanduser().resolve(), text)
         else:
-            remove_plug_interactively(config_path, text)
+            remove_device_interactively(config_path, text)
     except UserCancelled:
         UI.info("Cancelled. No pending changes were applied.")
         return 0

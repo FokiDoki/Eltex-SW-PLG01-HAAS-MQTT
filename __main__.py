@@ -1,4 +1,4 @@
-"""Command-line entry point for the ELTEX SW-PLG01 manager."""
+"""Command-line entry point for the ELTEX device manager."""
 
 from __future__ import annotations
 
@@ -13,11 +13,11 @@ from .server import Manager
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Manage ELTEX SW-PLG01 plugs through MQTT"
+        description="Manage supported ELTEX devices through MQTT"
     )
     parser.add_argument(
         "--config",
-        default="/etc/eltex-sw-plg01-manager/config.toml",
+        default="/etc/eltex-device-manager/config.toml",
         help="path to the TOML configuration file",
     )
     parser.add_argument(
@@ -36,7 +36,7 @@ def main() -> int:
     except ConfigError as error:
         raise SystemExit(f"Configuration error: {error}") from error
     if args.check_config:
-        print(f"Configuration is valid: {len(config.plugs)} plug(s)")
+        print(f"Configuration is valid: {len(config.devices)} device(s)")
         return 0
 
     logging.basicConfig(

@@ -1,4 +1,4 @@
-"""Multi-plug MQTT manager service."""
+"""Multi-device MQTT manager service."""
 
 from __future__ import annotations
 
@@ -10,9 +10,17 @@ from collections import deque
 from datetime import datetime, timezone
 
 from .config import Config
+from .devices import SW_RLY01, get_device_profile
 from .discovery import discovery_payload, discovery_topic
 from .http_server import MetricsHttpServer
-from .model import Command, PlugState, RELAY_STATE_CODE, RuntimeState
+from .model import (
+    Command,
+    DeviceState,
+    RELAY_STATE_CODE,
+    RuntimeState,
+    SwPlg01State,
+    SwRly01State,
+)
 from .mqtt import MqttClient, MqttError, Publish
 
 
@@ -24,19 +32,27 @@ class Manager:
 
     def __init__(self, config: Config) -> None:
         self.config = config
-        self.state = RuntimeState.from_configs(config.plugs)
+        self.state = RuntimeState.from_configs(config.devices)
         self.stop_event = threading.Event()
         self.client: MqttClient | None = None
         self.http = MetricsHttpServer(config.http, self.state)
         self._connected_once = False
-        self._command_topics: dict[str, tuple[PlugState, str]] = {}
-        for plug in self.state.plugs.values():
-            base = self._base(plug)
-            self._command_topics[f"{base}/relay/set"] = (plug, "relay")
-            self._command_topics[f"{base}/led/set"] = (plug, "led")
+        self._command_topics: dict[str, tuple[DeviceState, str, int | None]] = {}
+        for device in self.state.devices.values():
+            base = self._base(device)
+            profile = get_device_profile(device.config.type)
+            if device.config.type == SW_RLY01:
+                for channel in profile.relay_channels:
+                    self._command_topics[
+                        f"{base}/relay/{channel + 1}/set"
+                    ] = (device, "relay", channel)
+            else:
+                self._command_topics[f"{base}/relay/set"] = (device, "relay", 0)
+            if profile.supports_led:
+                self._command_topics[f"{base}/led/set"] = (device, "led", None)
 
-    def _base(self, plug: PlugState) -> str:
-        return f"{self.config.mqtt.base_topic}/{plug.config.id}"
+    def _base(self, device: DeviceState) -> str:
+        return f"{self.config.mqtt.base_topic}/{device.config.id}"
 
     @property
     def _manager_status_topic(self) -> str:
@@ -65,30 +81,29 @@ class Manager:
 
     def _subscriptions(self) -> tuple[str, ...]:
         topics = [f"{self.config.mqtt.discovery_prefix}/status"]
-        for plug in self.state.plugs.values():
-            topics.extend(
-                (
-                    f"dev/report/{plug.config.node_id}/#",
-                    f"sys/event/{plug.config.node_id}",
-                    f"{self._base(plug)}/relay/set",
-                    f"{self._base(plug)}/led/set",
-                )
-            )
+        for device in self.state.devices.values():
+            profile = get_device_profile(device.config.type)
+            topics.append(f"dev/report/{device.config.node_id}/#")
+            if device.config.type == SW_RLY01:
+                topics.append(f"sys/event/{device.config.node_id}/LWT")
+            if profile.supports_report_frequency or profile.supports_led:
+                topics.append(f"sys/event/{device.config.node_id}")
+        topics.extend(self._command_topics)
         return tuple(topics)
 
     def _publish_discovery(self) -> None:
-        for plug in self.state.plugs.values():
+        for device in self.state.devices.values():
             self._publish(
-                discovery_topic(self.config.mqtt, plug.config),
-                discovery_payload(self.config.mqtt, plug.config),
+                discovery_topic(self.config.mqtt, device.config),
+                discovery_payload(self.config.mqtt, device.config),
                 retain=True,
             )
 
-    def _publish_availability(self, plug: PlugState, available: bool) -> None:
+    def _publish_availability(self, device: DeviceState, available: bool) -> None:
         with self.state.lock:
-            plug.available = available
+            device.available = available
         self._publish(
-            f"{self._base(plug)}/availability",
+            f"{self._base(device)}/availability",
             "online" if available else "offline",
             retain=True,
         )
@@ -97,52 +112,37 @@ class Manager:
     def _format_number(value: float) -> str:
         return format(value, ".15g")
 
-    def _field_payload(self, plug: PlugState, field: str) -> str | None:
-        values: dict[str, float | bool | None] = {
-            "energy_wh": plug.energy_wh,
-            "energy_kwh": plug.energy_kwh,
-            "power": plug.power_w,
-            "current": plug.current_a,
-            "voltage": plug.voltage_v,
-            "apparent_power": plug.apparent_power_va,
-            "power_factor": plug.power_factor,
-            "rssi": plug.rssi_dbm,
-            "snr": plug.snr_db,
-            "update_interval": (
-                None
-                if plug.update_interval_seconds is None
-                else plug.update_interval_seconds * 1000.0
-            ),
-            "relay": plug.relay_closed,
-            "led": plug.led_on,
-        }
-        value = values[field]
+    def _field_payload(self, device: DeviceState, field: str) -> str | None:
+        try:
+            value = device.field_value(field)
+        except KeyError:
+            return None
         if value is None:
             return None
-        if field in {"relay", "led"}:
+        if device.is_switch_field(field):
             return "ON" if value else "OFF"
         return self._format_number(float(value))
 
-    def _publish_fields(self, plug: PlugState, fields: tuple[str, ...]) -> None:
+    def _publish_fields(self, device: DeviceState, fields: tuple[str, ...]) -> None:
         for field in fields:
-            payload = self._field_payload(plug, field)
+            payload = self._field_payload(device, field)
             if payload is not None:
-                self._publish(f"{self._base(plug)}/state/{field}", payload)
+                self._publish(f"{self._base(device)}/state/{field}", payload)
 
-    def _publish_telemetry(self, plug: PlugState) -> None:
+    def _publish_telemetry(self, device: DeviceState) -> None:
         with self.state.lock:
-            telemetry = plug.telemetry()
+            telemetry = device.telemetry()
         telemetry["published_at"] = datetime.now(timezone.utc).isoformat(
             timespec="milliseconds"
         )
         self._publish(
-            f"{self._base(plug)}/telemetry",
+            f"{self._base(device)}/telemetry",
             json.dumps(telemetry, ensure_ascii=False, separators=(",", ":")),
         )
 
-    def _publish_raw(self, plug: PlugState, message: Publish) -> None:
+    def _publish_raw(self, device: DeviceState, message: Publish) -> None:
         """Republish every native device message without coalescing or decoding."""
-        raw_topic = f"{self._base(plug)}/raw/{message.topic}"
+        raw_topic = f"{self._base(device)}/raw/{message.topic}"
         self._publish(raw_topic, message.payload)
         event = {
             "received_at": datetime.now(timezone.utc).isoformat(timespec="milliseconds"),
@@ -152,18 +152,19 @@ class Manager:
             "retain": message.retain,
         }
         self._publish(
-            f"{self._base(plug)}/events",
+            f"{self._base(device)}/events",
             json.dumps(event, ensure_ascii=False, separators=(",", ":")),
         )
         with self.state.lock:
-            plug.raw_messages_published += 1
+            device.raw_messages_published += 1
 
     def _publish_command_result(
-        self, plug: PlugState, command: Command, result: str, detail: str = ""
+        self, device: DeviceState, command: Command, result: str, detail: str = ""
     ) -> None:
         payload = {
             "timestamp": datetime.now(timezone.utc).isoformat(timespec="milliseconds"),
             "command": command.kind,
+            "channel": None if command.channel is None else command.channel + 1,
             "requested_state": (
                 None
                 if command.desired_state is None
@@ -174,144 +175,208 @@ class Manager:
         if detail:
             payload["detail"] = detail
         self._publish(
-            f"{self._base(plug)}/command/result",
+            f"{self._base(device)}/command/result",
             json.dumps(payload, ensure_ascii=False, separators=(",", ":")),
         )
 
-    def _queue_command(self, plug: PlugState, command: Command) -> None:
+    def _queue_command(self, device: DeviceState, command: Command) -> None:
         with self.state.lock:
-            plug.command_queue.append(command)
-        self._dispatch_next(plug)
+            device.command_queue.append(command)
+        self._dispatch_next(device)
 
-    def _dispatch_next(self, plug: PlugState) -> None:
+    def _dispatch_next(self, device: DeviceState) -> None:
         with self.state.lock:
             if (
-                plug.command_inflight is not None
-                or not plug.command_queue
-                or time.monotonic() < plug.command_quarantine_until
+                device.command_inflight is not None
+                or not device.command_queue
+                or time.monotonic() < device.command_quarantine_until
             ):
                 return
-            command = plug.command_queue.popleft()
-            plug.command_inflight = command
-            plug.command_deadline = (
+            command = device.command_queue.popleft()
+            device.command_inflight = command
+            device.command_deadline = (
                 time.monotonic() + self.config.manager.command_timeout_seconds
             )
-            plug.commands_sent += 1
+            device.commands_sent += 1
+        if device.config.type == SW_RLY01 and command.kind == "relay":
+            assert command.channel is not None
+            topic = (
+                f"dev/cmd/{device.config.node_id}/{command.channel}/"
+                f"{RELAY_STATE_CODE}"
+            )
+        else:
+            topic = f"sys/cmd/{device.config.node_id}"
         self._publish(
-            f"sys/cmd/{plug.config.node_id}",
+            topic,
             command.payload,
         )
 
-    def _ensure_report_frequency(self, plug: PlugState) -> None:
+    def _ensure_report_frequency(self, device: DeviceState) -> None:
         """Queue ATSETFREQ once the device is known to be reachable."""
-        if not plug.config.report_interval_ms:
+        if not get_device_profile(device.config.type).supports_report_frequency:
+            return
+        if not device.config.report_interval_ms:
             return
         with self.state.lock:
             already_pending = (
-                plug.command_inflight is not None
-                and plug.command_inflight.kind == "report_interval"
+                device.command_inflight is not None
+                and device.command_inflight.kind == "report_interval"
             ) or any(
-                command.kind == "report_interval" for command in plug.command_queue
+                command.kind == "report_interval" for command in device.command_queue
             )
-            if plug.report_interval_applied or already_pending:
+            if device.report_interval_applied or already_pending:
                 return
-            plug.command_queue.appendleft(
+            device.command_queue.appendleft(
                 Command(
                     "report_interval",
-                    f"execute ATSETFREQ={plug.config.report_interval_ms}",
+                    f"execute ATSETFREQ={device.config.report_interval_ms}",
                 )
             )
-        self._dispatch_next(plug)
+        self._dispatch_next(device)
 
-    def _poll_relay(self, plug: PlugState) -> None:
-        self._publish(
-            f"dev/cmd/{plug.config.node_id}/0/{RELAY_STATE_CODE}",
-            "GET",
-        )
+    def _poll_relay(self, device: DeviceState) -> None:
+        for channel in get_device_profile(device.config.type).relay_channels:
+            self._publish(
+                f"dev/cmd/{device.config.node_id}/{channel}/{RELAY_STATE_CODE}",
+                "GET",
+            )
 
     def _handle_control(self, message: Publish) -> None:
-        plug, kind = self._command_topics[message.topic]
+        device, kind, channel = self._command_topics[message.topic]
         try:
             value = message.payload.decode("utf-8").strip().upper()
         except UnicodeDecodeError:
             value = ""
         if value not in {"ON", "OFF"}:
-            command = Command(kind, "", None)
+            command = Command(kind, "", None, channel)
             with self.state.lock:
-                plug.command_failures += 1
+                device.command_failures += 1
             self._publish_command_result(
-                plug, command, "invalid", "payload must be ON or OFF"
+                device, command, "invalid", "payload must be ON or OFF"
             )
             return
         desired = value == "ON"
-        firmware = (
-            f"execute ATSETRELAY=0 {'on' if desired else 'off'}"
-            if kind == "relay"
-            else f"execute ATLS={'on' if desired else 'off'}"
-        )
-        self._queue_command(plug, Command(kind, firmware, desired))
+        if device.config.type == SW_RLY01:
+            command = Command(kind, "1" if desired else "0", desired, channel)
+        else:
+            firmware = (
+                f"execute ATSETRELAY=0 {'on' if desired else 'off'}"
+                if kind == "relay"
+                else f"execute ATLS={'on' if desired else 'off'}"
+            )
+            command = Command(kind, firmware, desired, channel)
+        self._queue_command(device, command)
 
-    def _handle_execute_result(self, plug: PlugState, payload: bytes) -> None:
+    def _handle_execute_result(self, device: DeviceState, payload: bytes) -> None:
         text = payload.decode("utf-8", errors="replace").strip().lower()
         if text not in {"execute success", "execute failure"}:
             return
         with self.state.lock:
-            if time.monotonic() < plug.command_quarantine_until:
+            if time.monotonic() < device.command_quarantine_until:
                 # This is most likely the uncorrelated late response that the
                 # quarantine exists to discard.
                 return
-            command = plug.command_inflight
+            command = device.command_inflight
             if command is None:
                 return
-            plug.command_inflight = None
-            plug.command_deadline = None
+            device.command_inflight = None
+            device.command_deadline = None
             success = text == "execute success"
             if success:
-                plug.command_successes += 1
+                device.command_successes += 1
                 if command.kind == "report_interval":
-                    plug.report_interval_applied = True
-                if command.kind == "led":
-                    plug.led_on = command.desired_state
+                    device.report_interval_applied = True
+                if command.kind == "led" and isinstance(device, SwPlg01State):
+                    device.led_on = command.desired_state
             else:
-                plug.command_failures += 1
+                device.command_failures += 1
 
         self._publish_command_result(
-            plug, command, "success" if success else "failure"
+            device, command, "success" if success else "failure"
         )
         if success and command.kind == "led":
-            self._publish_fields(plug, ("led",))
-            self._publish_telemetry(plug)
+            self._publish_fields(device, ("led",))
+            self._publish_telemetry(device)
         if success and command.kind == "relay":
             # Only the subsequent 00250000 report is authoritative.
-            self._poll_relay(plug)
-        self._dispatch_next(plug)
+            self._poll_relay(device)
+        self._dispatch_next(device)
 
-    def _handle_report(self, plug: PlugState, message: Publish) -> None:
-        self._publish_raw(plug, message)
+    def _confirm_relay_report(self, device: DeviceState, channel: int) -> None:
+        """Confirm a SW-RLY01 command once its matching state report arrives."""
+        if not isinstance(device, SwRly01State):
+            return
+        with self.state.lock:
+            command = device.command_inflight
+            relay_channel = device.channel_state(channel)
+            state = None if relay_channel is None else relay_channel.actual_state
+            if (
+                command is None
+                or command.kind != "relay"
+                or command.channel != channel
+                or command.desired_state != state
+            ):
+                return
+            device.command_inflight = None
+            device.command_deadline = None
+            device.command_successes += 1
+        self._publish_command_result(device, command, "success")
+        self._dispatch_next(device)
+
+    def _handle_report(self, device: DeviceState, message: Publish) -> None:
+        self._publish_raw(device, message)
         now_monotonic = time.monotonic()
         now = time.time()
-        code = message.topic.rsplit("/", 1)[-1]
+        parts = message.topic.rsplit("/", 2)
+        if len(parts) != 3:
+            return
+        _prefix, channel_text, code = parts
+        try:
+            channel = int(channel_text)
+        except ValueError:
+            return
         with self.state.lock:
-            plug.mark_message(report=True, now_monotonic=now_monotonic, now=now)
-            fields = plug.update_report(
-                code, message.payload, now_monotonic=now_monotonic
+            device.mark_message(report=True, now_monotonic=now_monotonic, now=now)
+            fields = device.update_report(
+                channel,
+                code,
+                message.payload,
+                now_monotonic=now_monotonic,
+                now=now,
             )
-            became_available = not plug.available
+            became_available = not device.available
         if became_available:
-            self._publish_availability(plug, True)
+            self._publish_availability(device, True)
         if fields:
-            self._publish_fields(plug, fields)
-            self._publish_telemetry(plug)
+            self._publish_fields(device, fields)
+            self._publish_telemetry(device)
+        if code == RELAY_STATE_CODE:
+            self._confirm_relay_report(device, channel)
         if became_available:
-            self._ensure_report_frequency(plug)
+            self._ensure_report_frequency(device)
 
-    def _handle_event(self, plug: PlugState, message: Publish) -> None:
-        self._publish_raw(plug, message)
+    def _handle_event(self, device: DeviceState, message: Publish) -> None:
+        self._publish_raw(device, message)
         with self.state.lock:
-            plug.mark_message(
+            device.mark_message(
                 report=False, now_monotonic=time.monotonic(), now=time.time()
             )
-        self._handle_execute_result(plug, message.payload)
+        self._handle_execute_result(device, message.payload)
+
+    def _handle_lwt(self, device: DeviceState, message: Publish) -> None:
+        """Apply the device's retained MQTT last-will availability state."""
+        self._publish_raw(device, message)
+        payload = message.payload.decode("utf-8", errors="replace").strip().lower()
+        if payload not in {"online", "offline"}:
+            return
+        available = payload == "online"
+        with self.state.lock:
+            device.mark_message(
+                report=False, now_monotonic=time.monotonic(), now=time.time()
+            )
+            changed = device.available != available
+        if changed:
+            self._publish_availability(device, available)
 
     def _handle_message(self, message: Publish) -> None:
         if message.topic == f"{self.config.mqtt.discovery_prefix}/status":
@@ -321,90 +386,104 @@ class Manager:
         if message.topic in self._command_topics:
             self._handle_control(message)
             return
-        for plug in self.state.plugs.values():
-            report_prefix = f"dev/report/{plug.config.node_id}/"
+        for device in self.state.devices.values():
+            report_prefix = f"dev/report/{device.config.node_id}/"
             if message.topic.startswith(report_prefix):
-                self._handle_report(plug, message)
+                self._handle_report(device, message)
                 return
-            if message.topic == f"sys/event/{plug.config.node_id}":
-                self._handle_event(plug, message)
+            if message.topic == f"sys/event/{device.config.node_id}/LWT":
+                self._handle_lwt(device, message)
+                return
+            if message.topic == f"sys/event/{device.config.node_id}":
+                self._handle_event(device, message)
                 return
 
-    def _prepare_plugs(self) -> None:
+    def _prepare_devices(self) -> None:
         now = time.monotonic()
-        for plug in self.state.plugs.values():
+        for device in self.state.devices.values():
+            profile = get_device_profile(device.config.type)
             with self.state.lock:
-                if plug.command_inflight is not None:
+                if device.command_inflight is not None:
                     # Relay, LED and interval commands are idempotent and can
                     # safely be retried after an uncertain connection loss.
-                    plug.command_queue.appendleft(plug.command_inflight)
-                    plug.command_inflight = None
-                    plug.command_deadline = None
-                plug.command_queue = deque(
+                    device.command_queue.appendleft(device.command_inflight)
+                    device.command_inflight = None
+                    device.command_deadline = None
+                device.command_queue = deque(
                     command
-                    for command in plug.command_queue
+                    for command in device.command_queue
                     if command.kind != "report_interval"
                 )
-                if plug.config.report_interval_ms:
-                    plug.command_queue.appendleft(
+                if profile.supports_report_frequency and device.config.report_interval_ms:
+                    device.command_queue.appendleft(
                         Command(
                             "report_interval",
-                            f"execute ATSETFREQ={plug.config.report_interval_ms}",
+                            f"execute ATSETFREQ={device.config.report_interval_ms}",
                         )
                     )
-                plug.next_relay_poll = now
-                plug.command_quarantine_until = 0.0
-                plug.report_interval_applied = False
-                plug.available = False
-                plug.relay_closed = None
+                device.next_relay_poll = now
+                device.command_quarantine_until = 0.0
+                device.report_interval_applied = False
+                device.available = False
+                device.clear_reported_state()
             self._publish(
-                f"{self._base(plug)}/availability", "offline", retain=True
+                f"{self._base(device)}/availability", "offline", retain=True
             )
-            self._publish(f"{self._base(plug)}/state/relay", "None")
-            if plug.led_on is None:
-                self._publish(f"{self._base(plug)}/state/led", "None")
+            for field in device.relay_fields:
+                self._publish(f"{self._base(device)}/state/{field}", "None")
+            if profile.supports_led and device.led_on is None:
+                self._publish(f"{self._base(device)}/state/led", "None")
 
     def _check_timers(self) -> None:
         now = time.monotonic()
-        for plug in self.state.plugs.values():
+        for device in self.state.devices.values():
+            profile = get_device_profile(device.config.type)
             with self.state.lock:
-                poll_due = now >= plug.next_relay_poll
+                poll_due = profile.supports_relay_poll and now >= device.next_relay_poll
                 if poll_due:
-                    plug.next_relay_poll = (
-                        now + plug.config.relay_poll_interval_ms / 1000.0
+                    device.next_relay_poll = (
+                        now + device.config.relay_poll_interval_ms / 1000.0
                     )
                 became_stale = (
-                    plug.available
-                    and plug.last_report_monotonic is not None
-                    and now - plug.last_report_monotonic
-                    > plug.config.availability_timeout_ms / 1000.0
+                    profile.availability_expires_without_reports
+                    and device.available
+                    and device.last_report_monotonic is not None
+                    and now - device.last_report_monotonic
+                    > device.config.availability_timeout_ms / 1000.0
                 )
                 timed_out = (
-                    plug.command_inflight is not None
-                    and plug.command_deadline is not None
-                    and now >= plug.command_deadline
+                    device.command_inflight is not None
+                    and device.command_deadline is not None
+                    and now >= device.command_deadline
                 )
-                timeout_command = plug.command_inflight if timed_out else None
+                timeout_command = device.command_inflight if timed_out else None
+                became_unavailable = (
+                    timed_out
+                    and not profile.availability_expires_without_reports
+                    and device.available
+                )
                 if timed_out:
-                    plug.command_inflight = None
-                    plug.command_deadline = None
+                    device.command_inflight = None
+                    device.command_deadline = None
                     # Firmware responses carry no command ID. Delay only this
-                    # plug's next command so a late generic response is ignored
-                    # without disrupting healthy plugs on the shared broker.
-                    plug.command_quarantine_until = (
+                    # device's next command so a late generic response is ignored
+                    # without disrupting healthy devices on the shared broker.
+                    device.command_quarantine_until = (
                         now + self.config.manager.command_timeout_seconds
                     )
-                    plug.command_timeouts += 1
-                    plug.command_failures += 1
+                    device.command_timeouts += 1
+                    device.command_failures += 1
             if poll_due:
-                self._poll_relay(plug)
+                self._poll_relay(device)
             if became_stale:
-                self._publish_availability(plug, False)
+                self._publish_availability(device, False)
+            if became_unavailable:
+                self._publish_availability(device, False)
             if timeout_command is not None:
                 self._publish_command_result(
-                    plug, timeout_command, "timeout", "device did not acknowledge command"
+                    device, timeout_command, "timeout", "device did not acknowledge command"
                 )
-            self._dispatch_next(plug)
+            self._dispatch_next(device)
 
     def _run_session(self) -> None:
         mqtt = self.config.mqtt
@@ -427,9 +506,9 @@ class Manager:
             self.state.mqtt_connected = True
         self._publish(self._manager_status_topic, "online", retain=True)
         self._publish_discovery()
-        self._prepare_plugs()
-        for plug in self.state.plugs.values():
-            self._dispatch_next(plug)
+        self._prepare_devices()
+        for device in self.state.devices.values():
+            self._dispatch_next(device)
         LOG.info("connected to mqtt://%s:%d", mqtt.host, mqtt.port)
 
         while not self.stop_event.is_set():

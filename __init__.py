@@ -1,3 +1,3 @@
-"""Minimal multi-device manager for ELTEX SW-PLG01 smart plugs."""
+"""Local MQTT, Home Assistant, and Prometheus manager for ELTEX devices."""
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"

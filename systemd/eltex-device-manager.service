@@ -1,17 +1,17 @@
 [Unit]
-Description=ELTEX SW-PLG01 MQTT and Prometheus manager
-Documentation=file:/opt/eltex-sw-plg01-manager/eltex_sw_plg01_manager/README.md
+Description=ELTEX device MQTT and Prometheus manager
+Documentation=file:/opt/eltex-device-manager/eltex_sw_plg01_manager/README.md
 Wants=network-online.target
 After=network-online.target mosquitto.service
 
 [Service]
 Type=simple
-User=eltex-plug-manager
-Group=eltex-plug-manager
-WorkingDirectory=/opt/eltex-sw-plg01-manager
+User=eltex-device-manager
+Group=eltex-device-manager
+WorkingDirectory=/opt/eltex-device-manager
 Environment=PYTHONDONTWRITEBYTECODE=1
-EnvironmentFile=-/etc/eltex-sw-plg01-manager/environment
-ExecStart=/opt/eltex-sw-plg01-manager/.venv/bin/python3 -m eltex_sw_plg01_manager --config /etc/eltex-sw-plg01-manager/config.toml
+EnvironmentFile=-/etc/eltex-device-manager/environment
+ExecStart=/opt/eltex-device-manager/.venv/bin/python3 -m eltex_sw_plg01_manager --config /etc/eltex-device-manager/config.toml
 Restart=on-failure
 RestartSec=2s
 TimeoutStopSec=10s

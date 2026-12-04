@@ -2,14 +2,16 @@
 set -euo pipefail
 
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
-INSTALL_ROOT=/opt/eltex-sw-plg01-manager
+INSTALL_ROOT=/opt/eltex-device-manager
 PACKAGE_DIR=${INSTALL_ROOT}/eltex_sw_plg01_manager
 TOOLS_DIR=${INSTALL_ROOT}/tools
 VENV_DIR=${INSTALL_ROOT}/.venv
-CONFIG_DIR=/etc/eltex-sw-plg01-manager
+CONFIG_DIR=/etc/eltex-device-manager
 CONFIG_FILE=${CONFIG_DIR}/config.toml
-SERVICE_FILE=/etc/systemd/system/eltex-sw-plg01-manager.service
-SERVICE_USER=eltex-plug-manager
+SERVICE_FILE=/etc/systemd/system/eltex-device-manager.service
+SERVICE_USER=eltex-device-manager
+LEGACY_CONFIG_FILE=/etc/eltex-sw-plg01-manager/config.toml
+LEGACY_SERVICE=eltex-sw-plg01-manager.service
 
 install_file() {
     local owner=$1
@@ -96,13 +98,13 @@ python3 -m venv "${VENV_DIR}"
     --requirement "${SCRIPT_DIR}/requirements.txt"
 install_file root root 0755 \
     "${SCRIPT_DIR}/eltex_sw_plg01_configurator.py" \
-    "${INSTALL_ROOT}/eltex_sw_plg01_configurator.py"
+    "${INSTALL_ROOT}/eltex_device_configurator.py"
 install_file root root 0755 \
     "${SCRIPT_DIR}/tools/plgreg.py" \
     "${TOOLS_DIR}/plgreg.py"
 for source in \
     __init__.py __main__.py config.py discovery.py http_server.py model.py \
-    mqtt.py prometheus.py server.py README.md config.example.toml \
+    mqtt.py prometheus.py server.py devices.py README.md config.example.toml \
     requirements.txt; do
     install_file root root 0644 \
         "${SCRIPT_DIR}/${source}" "${PACKAGE_DIR}/${source}"
@@ -113,11 +115,17 @@ if [[ -n ${SOURCE_CONFIG} ]]; then
     install_file root "${SERVICE_USER}" 0640 \
         "${SOURCE_CONFIG}" "${CONFIG_FILE}"
 elif [[ ! -e ${CONFIG_FILE} ]]; then
-    install_file root "${SERVICE_USER}" 0640 \
-        "${SCRIPT_DIR}/config.example.toml" "${CONFIG_FILE}"
+    if [[ -f ${LEGACY_CONFIG_FILE} ]]; then
+        install_file root "${SERVICE_USER}" 0640 \
+            "${LEGACY_CONFIG_FILE}" "${CONFIG_FILE}"
+        echo "Migrated existing configuration from ${LEGACY_CONFIG_FILE}."
+    else
+        install_file root "${SERVICE_USER}" 0640 \
+            "${SCRIPT_DIR}/config.example.toml" "${CONFIG_FILE}"
+    fi
 fi
 install_file root root 0644 \
-    "${SCRIPT_DIR}/systemd/eltex-sw-plg01-manager.service" "${SERVICE_FILE}"
+    "${SCRIPT_DIR}/systemd/eltex-device-manager.service" "${SERVICE_FILE}"
 
 cd "${INSTALL_ROOT}"
 if [[ -f ${CONFIG_DIR}/environment ]]; then
@@ -131,13 +139,18 @@ fi
     --config "${CONFIG_FILE}" \
     --check-config
 systemctl daemon-reload
-systemctl enable eltex-sw-plg01-manager.service
+if systemctl is-enabled --quiet "${LEGACY_SERVICE}" 2>/dev/null \
+    || systemctl is-active --quiet "${LEGACY_SERVICE}" 2>/dev/null; then
+    systemctl disable --now "${LEGACY_SERVICE}"
+    echo "Stopped legacy ${LEGACY_SERVICE}; use eltex-device-manager.service now."
+fi
+systemctl enable eltex-device-manager.service
 
 if ((START_SERVICE)); then
-    systemctl restart eltex-sw-plg01-manager.service
-    systemctl --no-pager --full status eltex-sw-plg01-manager.service || true
+    systemctl restart eltex-device-manager.service
+    systemctl --no-pager --full status eltex-device-manager.service || true
 else
     echo
     echo "Installed successfully. Review ${CONFIG_FILE}, then start with:"
-    echo "  sudo systemctl start eltex-sw-plg01-manager.service"
+    echo "  sudo systemctl start eltex-device-manager.service"
 fi

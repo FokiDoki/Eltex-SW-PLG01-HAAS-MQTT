@@ -9,6 +9,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+try:
+    from .devices import PROFILES, SW_PLG01, get_device_profile
+except ImportError:  # pragma: no cover - used by the standalone configurator.
+    from devices import PROFILES, SW_PLG01, get_device_profile
+
 
 TOPIC_ID_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 
@@ -30,10 +35,10 @@ class MqttConfig:
     port: int = 1883
     username: str = ""
     password: str = ""
-    client_id: str = "eltex-sw-plg01-manager"
+    client_id: str = "eltex-device-manager"
     keepalive: int = 30
     qos: int = 1
-    base_topic: str = "eltex_sw_plg01"
+    base_topic: str = "eltex_devices"
     discovery_prefix: str = "homeassistant"
 
 
@@ -45,18 +50,24 @@ class ManagerConfig:
 
 
 @dataclass(frozen=True)
-class PlugConfig:
+class DeviceConfig:
     node_id: str
     id: str
     default_name: str | None = None
-    report_interval_ms: int = 1000
-    relay_poll_interval_ms: int = 1000
+    type: str = SW_PLG01
+    report_interval_ms: int = 0
+    relay_poll_interval_ms: int = 0
     availability_timeout_ms: int = 5000
 
     @property
     def discovery_name(self) -> str:
         """Return the initial device name suggested to Home Assistant."""
-        return self.default_name or f"ELTEX SW-PLG01 {self.id}"
+        return self.default_name or f"{get_device_profile(self.type).default_name_prefix} {self.id}"
+
+
+# Kept for Python callers that used the original public model. New code should
+# use DeviceConfig and Config.devices.
+PlugConfig = DeviceConfig
 
 
 @dataclass(frozen=True)
@@ -64,7 +75,12 @@ class Config:
     http: HttpConfig
     mqtt: MqttConfig
     manager: ManagerConfig
-    plugs: tuple[PlugConfig, ...]
+    devices: tuple[DeviceConfig, ...]
+
+    @property
+    def plugs(self) -> tuple[DeviceConfig, ...]:
+        """Compatibility view for configurations created before multi-device support."""
+        return self.devices
 
 
 def _table(raw: dict[str, Any], key: str) -> dict[str, Any]:
@@ -125,7 +141,9 @@ def load_config(path: str | Path) -> Config:
     except tomllib.TOMLDecodeError as error:
         raise ConfigError(f"invalid TOML in {config_path}: {error}") from error
 
-    _reject_unknown(raw, {"http", "mqtt", "manager", "plugs"}, "root")
+    _reject_unknown(raw, {"http", "mqtt", "manager", "devices", "plugs"}, "root")
+    if "devices" in raw and "plugs" in raw:
+        raise ConfigError("devices and legacy plugs cannot be configured together")
 
     http_raw = _table(raw, "http")
     _reject_unknown(http_raw, {"host", "port", "metrics_path"}, "[http]")
@@ -176,7 +194,7 @@ def load_config(path: str | Path) -> Config:
     qos = _integer(mqtt_raw, "qos", 1)
     if qos not in (0, 1):
         raise ConfigError("mqtt.qos must be 0 or 1")
-    client_id = _string(mqtt_raw, "client_id", "eltex-sw-plg01-manager")
+    client_id = _string(mqtt_raw, "client_id", "eltex-device-manager")
     if not client_id or len(client_id.encode("utf-8")) > 65535:
         raise ConfigError("mqtt.client_id must be a non-empty MQTT string")
     mqtt = MqttConfig(
@@ -188,7 +206,7 @@ def load_config(path: str | Path) -> Config:
         keepalive=keepalive,
         qos=qos,
         base_topic=_mqtt_topic(
-            _string(mqtt_raw, "base_topic", "eltex_sw_plg01"),
+            _string(mqtt_raw, "base_topic", "eltex_devices"),
             "mqtt.base_topic",
         ),
         discovery_prefix=_mqtt_topic(
@@ -214,14 +232,17 @@ def load_config(path: str | Path) -> Config:
         raise ConfigError("manager.log_level is invalid")
     manager = ManagerConfig(reconnect_delay, command_timeout, log_level)
 
-    plugs_raw = raw.get("plugs", [])
-    if not isinstance(plugs_raw, list):
-        raise ConfigError("plugs must be an array of TOML tables")
+    legacy_plugs = "plugs" in raw
+    devices_raw = raw.get("plugs", []) if legacy_plugs else raw.get("devices", [])
+    table_name = "plugs" if legacy_plugs else "devices"
+    if not isinstance(devices_raw, list):
+        raise ConfigError(f"{table_name} must be an array of TOML tables")
 
-    plugs: list[PlugConfig] = []
+    devices: list[DeviceConfig] = []
     node_ids: set[str] = set()
-    plug_ids: set[str] = set()
-    allowed_plug_keys = {
+    device_ids: set[str] = set()
+    allowed_device_keys = {
+        "type",
         "node_id",
         "id",
         "default_name",
@@ -231,66 +252,84 @@ def load_config(path: str | Path) -> Config:
         "relay_poll_interval_ms",
         "availability_timeout_ms",
     }
-    for index, plug_raw in enumerate(plugs_raw, 1):
-        where = f"[[plugs]] #{index}"
-        if not isinstance(plug_raw, dict):
+    for index, device_raw in enumerate(devices_raw, 1):
+        where = f"[[{table_name}]] #{index}"
+        if not isinstance(device_raw, dict):
             raise ConfigError(f"{where} must be a TOML table")
-        _reject_unknown(plug_raw, allowed_plug_keys, where)
+        _reject_unknown(device_raw, allowed_device_keys, where)
         for required in ("node_id", "id"):
-            if required not in plug_raw:
+            if required not in device_raw:
                 raise ConfigError(f"{where}.{required} is required")
-        node_id = _string(plug_raw, "node_id", "")
-        plug_id = _string(plug_raw, "id", "")
-        if "default_name" in plug_raw and "name" in plug_raw:
+        if not legacy_plugs and "type" not in device_raw:
+            raise ConfigError(f"{where}.type is required")
+        device_type = (
+            SW_PLG01 if legacy_plugs else _string(device_raw, "type", "")
+        )
+        if device_type not in PROFILES:
+            supported = ", ".join(sorted(PROFILES))
+            raise ConfigError(f"{where}.type must be one of: {supported}")
+        profile = get_device_profile(device_type)
+        node_id = _string(device_raw, "node_id", "")
+        device_id = _string(device_raw, "id", "")
+        if "default_name" in device_raw and "name" in device_raw:
             raise ConfigError(
                 f"{where}.default_name and legacy "
                 f"{where}.name are mutually exclusive"
             )
         default_name: str | None = None
-        if "default_name" in plug_raw:
-            default_name = _string(plug_raw, "default_name", "")
-        elif "name" in plug_raw:
-            default_name = _string(plug_raw, "name", "")
+        if "default_name" in device_raw:
+            default_name = _string(device_raw, "default_name", "")
+        elif "name" in device_raw:
+            default_name = _string(device_raw, "name", "")
         if not node_id or any(char in node_id for char in "/+#\x00"):
             raise ConfigError(f"{where}.node_id contains invalid MQTT characters")
-        if not TOPIC_ID_RE.fullmatch(plug_id):
+        if not TOPIC_ID_RE.fullmatch(device_id):
             raise ConfigError(
                 f"{where}.id must contain only ASCII letters, digits, '_' or '-'"
             )
         if default_name is not None and not default_name.strip():
             raise ConfigError(f"{where}.default_name must not be empty")
         if node_id in node_ids:
-            raise ConfigError(f"duplicate plugs.node_id: {node_id}")
-        if plug_id in plug_ids:
-            raise ConfigError(f"duplicate plugs.id: {plug_id}")
+            raise ConfigError(f"duplicate {table_name}.node_id: {node_id}")
+        if device_id in device_ids:
+            raise ConfigError(f"duplicate {table_name}.id: {device_id}")
 
-        report_interval = _integer(plug_raw, "report_interval_ms", 1000)
-        relay_poll_interval = _integer(plug_raw, "relay_poll_interval_ms", 1000)
+        report_default = 1000 if profile.supports_report_frequency else 0
+        poll_default = 1000 if profile.supports_relay_poll else 0
+        report_interval = _integer(device_raw, "report_interval_ms", report_default)
+        relay_poll_interval = _integer(device_raw, "relay_poll_interval_ms", poll_default)
         default_availability = max(5000, report_interval * 3)
         availability_timeout = _integer(
-            plug_raw, "availability_timeout_ms", default_availability
+            device_raw, "availability_timeout_ms", default_availability
         )
         if report_interval < 0:
             raise ConfigError(f"{where}.report_interval_ms must be zero or greater")
-        if relay_poll_interval <= 0:
+        if profile.supports_relay_poll and relay_poll_interval <= 0:
             raise ConfigError(
                 f"{where}.relay_poll_interval_ms must be greater than zero"
+            )
+        if not profile.supports_report_frequency and report_interval != 0:
+            raise ConfigError(f"{where}.report_interval_ms is not supported by {device_type}")
+        if not profile.supports_relay_poll and relay_poll_interval != 0:
+            raise ConfigError(
+                f"{where}.relay_poll_interval_ms is not supported by {device_type}"
             )
         if availability_timeout <= 0:
             raise ConfigError(
                 f"{where}.availability_timeout_ms must be greater than zero"
             )
-        plugs.append(
-            PlugConfig(
+        devices.append(
+            DeviceConfig(
                 node_id=node_id,
-                id=plug_id,
+                id=device_id,
                 default_name=default_name,
+                type=device_type,
                 report_interval_ms=report_interval,
                 relay_poll_interval_ms=relay_poll_interval,
                 availability_timeout_ms=availability_timeout,
             )
         )
         node_ids.add(node_id)
-        plug_ids.add(plug_id)
+        device_ids.add(device_id)
 
-    return Config(http=http, mqtt=mqtt, manager=manager, plugs=tuple(plugs))
+    return Config(http=http, mqtt=mqtt, manager=manager, devices=tuple(devices))
